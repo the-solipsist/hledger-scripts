@@ -1,62 +1,141 @@
 #!/usr/bin/env bash
 
-service="currencyscoop"
-#service="alphavantage"
-#service="currconv"
+# ==============================================================================
+# Script: get_currency_prices.sh
+# Purpose: Fetches latest currency exchange rates and updates hledger prices.
+# ==============================================================================
+
+# 1. Safety & Dependencies
+# ------------------------------------------------------------------------------
+# -e: Exit on error, -u: Exit on undefined variable, -o pipefail: Pipeline fails if any part fails
+set -euo pipefail
+
+# Required tools check
+command -v jq >/dev/null 2>&1 || { echo >&2 "jq is required but not installed."; exit 1; }
+command -v curl >/dev/null 2>&1 || { echo >&2 "curl is required but not installed."; exit 1; }
+command -v hledger >/dev/null 2>&1 || { echo >&2 "hledger is required but not installed."; exit 1; }
+
+# 2. Configuration
+# ------------------------------------------------------------------------------
+# Service selection: currencybeacon (default), frankfurter, alphavantage, fixer, currconv
+service="${1:-currencybeacon}"
 base_currency="INR"
+base_symbol="₹"
 
-ledger_dir=~/accounts
-rates_file=$ledger_dir/rates_currency.journal
-foreign_file=$ledger_dir/foreignholdings.journal
-all_file=$ledger_dir/all.journal
-. $ledger_dir/scripts/$service-api.key
+# File paths
+ledger_dir="$HOME/accounts"
+rates_file="$ledger_dir/journals/rates/rates_currency.journal"
+latest_file="$ledger_dir/latest.journal"
+key_file="$ledger_dir/scripts/key_${service}-api.key"
 
-if [ $service = "alphavantage" ]
- then
- curl -s https://www.alphavantage.co/physical_currency_list/ | awk -F',' '{print $1}' > /tmp/currency-list
-elif [ $service = "currencyscoop" ]
- then
- curl -s "https://api.currencyscoop.com/v1/currencies?api_key=${key}" | jq -r '.response.fiats[].currency_code' > /tmp/currency-list
+# Validate service choice
+valid_services=("alphavantage" "currencybeacon" "currconv" "fixer" "frankfurter")
+if [[ ! " ${valid_services[*]} " =~ " ${service} " ]]; then
+    echo "Error: Invalid service '$service'. Valid services are: ${valid_services[*]}"
+    exit 1
 fi
 
-hledger -f $all_file commodities > /tmp/ledger-commodities
-readarray -t ledger_commodities < /tmp/ledger-commodities
-rm /tmp/ledger-currencies 2> /dev/null
+# Load API Key (except for Frankfurter)
+key=""
+if [[ "$service" != "frankfurter" ]]; then
+    if [[ -f "$key_file" ]]; then
+        # shellcheck disable=SC1090
+        . "$key_file"
+    else
+        echo "Error: API key file not found at $key_file"; exit 1
+    fi
+fi
 
-for c in "${ledger_commodities[@]}"
- do
-  if [[ "${#c}" == 6 || "${#c}" == 3 ]];
-  then echo ${c} | cut -b1-3 | sponge -a /tmp/ledger-currencies;
-  fi
-done
+echo "Using service: $service"
 
-grep -w -o -f /tmp/currency-list /tmp/ledger-currencies > /tmp/valid-currencies
-readarray -t foreign_currencies < /tmp/valid-currencies
+# 3. Identify Currencies & Setup Temp Files
+# ------------------------------------------------------------------------------
+temp_rates=$(mktemp)
+# Cleanup temporary file on exit
+trap 'rm -f "$temp_rates"' EXIT
 
-for foreign_currency in "${foreign_currencies[@]}"
-do
-  if [ $service = "alphavantage" ]
-    then
-    site="https://www.alphavantage.co/query?function=CURRENCY_EXCHANGE_RATE&from_currency=${foreign_currency}&to_currency=$base_currency&apikey=$key"
-    extract_rate () { jq -r '.[]["5. Exchange Rate"]'; }
-    sleep 15s #rate limit to keep the API happy
-  elif [ $service = "fixer" ]
-    then
-    site="http://data.fixer.io/api/convert?access_key=$key&from=$base_currency&to=${foreign_currency}&amount=1"
-    extract_rate () { jq -r '.result'; }
-  elif [ $service = "currconv" ]
-    then
-    site="https://free.currconv.com/api/v7/convert?q=${foreign_currency}_${base_currency}&compact=yes&apiKey=$key"
-    extract_rate () { jq -r '.results[].val'; }
-  elif [ $service = "currencyscoop" ]
-    then
-    site="https://api.currencyscoop.com/v1/convert?from=${foreign_currency}&to=${base_currency}&amount=1&api_key=${key}"
-    extract_rate () { jq -r '.response.value'; }
-  fi
-  printf "$site\n"
-  curl -s $site | \
-  extract_rate | \
-  awk -v c=$foreign_currency '{print "P",strftime("%Y-%m-%d"),c,"₹"$1}' | \
-  sponge -a $rates_file
-done
-awk ' !x[$0]++' $rates_file | tail -n 10
+# Extract 3-letter currency codes from current assets in ledger, excluding the base currency
+readarray -t foreign_currencies < <(hledger -f "$latest_file" bal assets --layout=bare -0 -N | \
+    awk '{print $4}' | grep -E '^[A-Z]{3}$' | grep -v "^${base_currency}$")
+
+if [[ ${#foreign_currencies[@]} -eq 0 ]]; then
+    echo "No foreign currencies found in ledger."
+    exit 0
+fi
+
+echo "Currencies to fetch: ${foreign_currencies[*]}"
+symbols=$(IFS=,; echo "${foreign_currencies[*]}")
+
+# 4. Fetch Rates
+# ------------------------------------------------------------------------------
+
+if [[ "$service" == "frankfurter" ]]; then
+    # --- Batch Mode (Efficiency: 1 Request) ---
+    # Frankfurter supports batch fetching relative to any base currency.
+    url="https://api.frankfurter.dev/v1/latest?from=${base_currency}&to=${symbols}"
+    
+    echo "Fetching batch rates from Frankfurter..."
+    # Note: Results are "1 INR = X Foreign". We calculate "1 Foreign = 1/X INR".
+    curl -s --retry 3 "$url" | \
+    jq -r --arg base "$base_symbol" '.date as $d | .rates | to_entries[] | "P \($d) \(.key) \($base)\(1/.value)"' \
+    >> "$temp_rates"
+
+elif [[ "$service" == "currencybeacon" ]]; then
+    # --- Batch Mode (Efficiency: 1 Request) ---
+    # CurrencyBeacon supports batch fetching.
+    url="https://api.currencybeacon.com/v1/latest?api_key=${key}&base=${base_currency}&symbols=${symbols}"
+    
+    echo "Fetching batch rates from CurrencyBeacon..."
+    # Note: Results are "1 INR = X Foreign". We calculate "1 Foreign = 1/X INR".
+    # We also strip the time part from the ISO date string.
+    curl -s --retry 3 "$url" | \
+    jq -r --arg base "$base_symbol" \
+        '.response.date as $d | .response.rates | to_entries[] | "P \($d | sub("T.*";"")) \(.key) \($base)\(1/.value)"' \
+        >> "$temp_rates"
+
+else
+    # --- Loop Mode (Standard: N Requests) ---
+    # Used for services that require individual requests or have specific plan limits.
+    for curr in "${foreign_currencies[@]}"; do
+        val=""
+        
+        case "$service" in
+            "alphavantage")
+                site="https://www.alphavantage.co/query?function=CURRENCY_EXCHANGE_RATE&from_currency=${curr}&to_currency=$base_currency&apikey=$key"
+                val=$(curl -s --retry 3 "$site" | jq -r '.[]["5. Exchange Rate"]')
+                sleep 15s # Strict rate limit for AlphaVantage free tier
+                ;;
+            "fixer")
+                site="http://data.fixer.io/api/convert?access_key=$key&from=$curr&to=$base_currency&amount=1"
+                val=$(curl -s --retry 3 "$site" | jq -r '.result')
+                ;;
+            "currconv")
+                site="https://free.currconv.com/api/v7/convert?q=${curr}_${base_currency}&compact=yes&apiKey=$key"
+                val=$(curl -s --retry 3 "$site" | jq -r '.results[].val')
+                ;;
+        esac
+
+        # Validate that we got a numeric response before adding to temp file
+        if [[ -n "${val:-}" && "$val" != "null" && "$val" != "" ]]; then
+            echo "P $(date +%Y-%m-%d) $curr $base_symbol$val" >> "$temp_rates"
+        else
+            echo "Warning: Could not fetch rate for $curr via $service"
+        fi
+    done
+fi
+
+# 5. Atomic Update & Deduplication
+# ------------------------------------------------------------------------------
+if [[ -s "$temp_rates" ]]; then
+    # Append new rates to the journal
+    cat "$temp_rates" >> "$rates_file"
+    
+    # Remove duplicate entries while preserving order
+    # Writes to a temp file first to ensure the operation is atomic
+    awk '!seen[$0]++' "$rates_file" > "${rates_file}.tmp" && mv "${rates_file}.tmp" "$rates_file"
+    
+    echo "Success: Rates updated in $rates_file"
+    tail -n 5 "$rates_file"
+else
+    echo "Notice: No new rates were added."
+fi
