@@ -36,7 +36,7 @@ fi
 # Decode HTML entities and parse
 # Note: JSON values are typically per 10g for gold. 
 # We divide by 10 to get the price per 1 gram as per existing journal convention.
-decoded_json=$(python3 -c "import html, sys; print(html.unescape(sys.stdin.read()))" <<< "$raw_json")
+decoded_json=$(echo "$raw_json" | sed 's/&quot;/"/g')
 
 # Process each purity defined in configuration
 for i in "${!gold_purities[@]}"; do
