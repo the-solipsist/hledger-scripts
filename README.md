@@ -48,10 +48,10 @@ Prints RBI/FBIL reference rates from NSE's JSON endpoint to stdout (JSON by defa
 
 ### 8. Bank TT Rates (`fetch_tt_rates.py`)
 Downloads daily TT / FX-card rates from **IOB**, **PNB**, **SBI** and **YES Bank**, persists them idempotently as CSVs under `$LEDGER_DIR/data/`, then:
-- compares today's published TT Buy rates against the RBI/FBIL reference rate (from a local archive CSV if one exists; a sibling `update_rbi_archive.py`, if you keep one alongside, refreshes it first), and
+- compares today's published TT Buy rates against the RBI/FBIL reference rate (from a local archive CSV if one exists, else downloaded from the [rbi-forex-reference-rates](https://github.com/the-solipsist/rbi-forex-reference-rates) dataset; a sibling `update_rbi_archive.py`, if you keep one alongside, refreshes the local archive first), and
 - compares inward remittances recorded in the ledger against both the RBI/FBIL rate and the bank's published TT Buy rate.
 
-Options: `--banks iob,pnb,sbi,yes`, `--currency USD`, `--no-fetch`, `--no-rbi-update`, `--no-compare`, `--since YYYY-MM-DD`, `--limit N`, `--dry-run`. Requires `requests`, `beautifulsoup4` and `pypdf`.
+Options: `--banks iob,pnb,sbi,yes`, `--currency USD`, `--no-fetch`, `--no-rbi-update`, `--rbi-url URL` (online archive override; default `$RBI_ARCHIVE_URL` or the dataset repo), `--no-compare`, `--since YYYY-MM-DD`, `--limit N`, `--dry-run`. Requires `requests`, `beautifulsoup4` and `pypdf`.
 
 ### Bank Import Helpers
 

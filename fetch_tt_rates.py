@@ -17,10 +17,13 @@ Example:
 Requires ``requests``, ``beautifulsoup4`` and ``pypdf``.
 ``update_rbi_archive.py`` alongside this file is optional: when present it
 refreshes the local RBI archive CSV before comparing; without it the
-comparison uses whatever archive already exists (or reports RBI rates
-unavailable). Paths derive from ``LEDGER_DIR`` (default ``~/accounts``):
-fetched rates persist under ``$LEDGER_DIR/data/`` and the ledger is read
-from ``$LEDGER_DIR/latest.journal``.
+comparison uses a local archive CSV when present, else downloads the
+long-format dataset from github.com/the-solipsist/rbi-forex-reference-rates
+(override with ``--rbi-url`` / ``$RBI_ARCHIVE_URL``; ``--no-fetch`` or
+``--no-rbi-update`` disables the download, and RBI rates are then reported
+unavailable if no local archive exists). Paths derive from ``LEDGER_DIR``
+(default ``~/accounts``): fetched rates persist under ``$LEDGER_DIR/data/``
+and the ledger is read from ``$LEDGER_DIR/latest.journal``.
 """
 
 from __future__ import annotations
@@ -81,6 +84,13 @@ SBI_RATES_DIR = DATA_DIR / "tax" / "reference" / "sbi_tt_rates"
 # Archive filename maintained by update_rbi_archive.py, if you keep one.
 RBI_LONG_NAME = "rbi_forex_reference_rates_1998_2026_long.csv"
 RBI_LONG_CSV = JOURNALS_DIR / "rates" / "prices" / "rbi" / RBI_LONG_NAME
+# Online fallback dataset (same long format): used only when no local
+# archive CSV exists. Override with $RBI_ARCHIVE_URL or --rbi-url.
+RBI_ARCHIVE_URL = os.environ.get(
+    "RBI_ARCHIVE_URL",
+    "https://raw.githubusercontent.com/the-solipsist/rbi-forex-reference-rates"
+    "/main/rbi_forex_reference_rates_long.csv",
+)
 
 IOB_COLUMNS = [
     "date",
@@ -705,26 +715,43 @@ def save_sbi_rates(
     return changed
 
 
-def load_rbi_rates(currency: str, csv_path: Path = RBI_LONG_CSV) -> dict[dt.date, Decimal]:
-    """Load RBI/FBIL reference rates (per 1 foreign unit) from the local archive CSV."""
+def load_rbi_rates(
+    currency: str,
+    csv_path: Path = RBI_LONG_CSV,
+    url: str | None = None,
+) -> dict[dt.date, Decimal]:
+    """Load RBI/FBIL reference rates (per 1 foreign unit).
+
+    Reads the local archive CSV when present; otherwise downloads the
+    long-format CSV from ``url`` (the rbi-forex-reference-rates dataset)
+    when given. Returns {} when neither is available.
+    """
     rates: dict[dt.date, Decimal] = {}
-    if not csv_path.exists():
+    if csv_path.exists():
+        text = csv_path.read_text(encoding="utf-8")
+    elif url:
+        try:
+            resp = requests.get(url, timeout=REQUEST_TIMEOUT)
+            resp.raise_for_status()
+            text = resp.text
+        except requests.RequestException:
+            return rates
+    else:
         return rates
     cur = currency.upper()
-    with csv_path.open("r", encoding="utf-8", newline="") as fh:
-        for row in csv.DictReader(fh):
-            if row.get("currency", "").upper() != cur:
-                continue
-            d_str = row.get("date", "").strip()
-            r_val = _parse_dec(row.get("rate"))
-            u_val = _parse_dec(row.get("unit")) or Decimal(1)
-            if not d_str or r_val is None or u_val <= 0:
-                continue
-            try:
-                d = dt.date.fromisoformat(d_str)
-            except ValueError:
-                continue
-            rates[d] = (r_val / u_val).quantize(Q4, rounding=ROUND_HALF_UP)
+    for row in csv.DictReader(io.StringIO(text)):
+        if row.get("currency", "").upper() != cur:
+            continue
+        d_str = row.get("date", "").strip()
+        r_val = _parse_dec(row.get("rate"))
+        u_val = _parse_dec(row.get("unit")) or Decimal(1)
+        if not d_str or r_val is None or u_val <= 0:
+            continue
+        try:
+            d = dt.date.fromisoformat(d_str)
+        except ValueError:
+            continue
+        rates[d] = (r_val / u_val).quantize(Q4, rounding=ROUND_HALF_UP)
     return rates
 
 
@@ -1063,7 +1090,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-rbi-update",
         action="store_true",
-        help="Skip refreshing recent RBI/FBIL reference rates from NSE",
+        help="Skip refreshing recent RBI/FBIL reference rates from NSE "
+        "and skip the online archive download",
+    )
+    parser.add_argument(
+        "--rbi-url",
+        default=RBI_ARCHIVE_URL,
+        help="URL of the online RBI archive long CSV, used when no local "
+        "archive exists (default: $RBI_ARCHIVE_URL or the "
+        "rbi-forex-reference-rates dataset; empty string disables)",
     )
     parser.add_argument(
         "--no-compare",
@@ -1124,7 +1159,10 @@ def main(argv: list[str] | None = None) -> int:
             except (requests.RequestException, ValueError, RuntimeError, OSError) as exc:
                 print(f"[ERROR] {label} fetch failed: {exc}", file=sys.stderr)
 
-    rbi_rates = load_rbi_rates(cur)
+    rbi_rates = load_rbi_rates(
+        cur,
+        url=None if (args.no_fetch or args.no_rbi_update) else (args.rbi_url or None),
+    )
     if not args.no_fetch and not args.no_rbi_update:
         try:
             import update_rbi_archive
