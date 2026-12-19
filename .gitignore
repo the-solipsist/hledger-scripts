@@ -1,0 +1,6 @@
+# API keys — never commit (scripts source these at runtime)
+key_*-api.key
+
+# Python caches
+__pycache__/
+*.pyc
