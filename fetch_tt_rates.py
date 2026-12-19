@@ -3,7 +3,6 @@
 
 Downloads daily Telegraphic Transfer (TT) / FX Card rates from Indian Overseas
 Bank (IOB), Punjab National Bank (PNB), State Bank of India (SBI), and YES Bank,
-refreshes recent RBI/FBIL reference rates via ``update_rbi_archive.py``,
 persists the fetched rates idempotently under ``data/``, compares today's
 published TT Buy rates against the RBI/FBIL reference rate, and compares
 historical/recent inward remittances in the ledger against both the RBI/FBIL
@@ -15,11 +14,13 @@ Example:
     python3 fetch_tt_rates.py --no-fetch --currency USD --limit 10
     python3 fetch_tt_rates.py --banks iob,pnb,sbi --no-compare
 
-Requires ``requests``, ``beautifulsoup4`` and ``pypdf`` (plus
-``update_rbi_archive.py`` alongside this file). Paths derive from
-``LEDGER_DIR`` (default ``~/accounts``): fetched rates persist under
-``$LEDGER_DIR/data/`` and the ledger is read from
-``$LEDGER_DIR/latest.journal``.
+Requires ``requests``, ``beautifulsoup4`` and ``pypdf``.
+``update_rbi_archive.py`` alongside this file is optional: when present it
+refreshes the local RBI archive CSV before comparing; without it the
+comparison uses whatever archive already exists (or reports RBI rates
+unavailable). Paths derive from ``LEDGER_DIR`` (default ``~/accounts``):
+fetched rates persist under ``$LEDGER_DIR/data/`` and the ledger is read
+from ``$LEDGER_DIR/latest.journal``.
 """
 
 from __future__ import annotations
@@ -41,8 +42,8 @@ import requests
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling module
-import update_rbi_archive
+# Sibling update_rbi_archive.py (optional) is imported lazily in main().
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 LEDGER_DIR = Path(os.environ.get("LEDGER_DIR", Path.home() / "accounts"))
 DATA_DIR = LEDGER_DIR / "data"
@@ -77,7 +78,9 @@ IOB_CSV_PATH = DATA_DIR / "iob" / "card_rates.csv"
 PNB_CSV_PATH = DATA_DIR / "pnb" / "card_rates.csv"
 YES_CSV_PATH = DATA_DIR / "yes" / "card_rates.csv"
 SBI_RATES_DIR = DATA_DIR / "tax" / "reference" / "sbi_tt_rates"
-RBI_LONG_CSV = JOURNALS_DIR / "rates" / "prices" / "rbi" / update_rbi_archive.LONG_NAME
+# Archive filename maintained by update_rbi_archive.py, if you keep one.
+RBI_LONG_NAME = "rbi_forex_reference_rates_1998_2026_long.csv"
+RBI_LONG_CSV = JOURNALS_DIR / "rates" / "prices" / "rbi" / RBI_LONG_NAME
 
 IOB_COLUMNS = [
     "date",
@@ -1124,21 +1127,28 @@ def main(argv: list[str] | None = None) -> int:
     rbi_rates = load_rbi_rates(cur)
     if not args.no_fetch and not args.no_rbi_update:
         try:
-            today = dt.date.today()
-            if args.dry_run:
-                recs = update_rbi_archive.fetch_chunk(today - dt.timedelta(days=7), today)
-                for d_str, c_str, r_str, u_str in update_rbi_archive.to_long_rows(recs):
-                    if c_str.upper() == cur:
-                        u_dec = Decimal(u_str)
-                        rbi_rates[dt.date.fromisoformat(d_str)] = (
-                            Decimal(r_str) / u_dec
-                        ).quantize(Q4, rounding=ROUND_HALF_UP)
-            else:
-                update_rbi_archive.main(["--source", "nse", "--debug", str(args.debug),
-                                         "--archive-dir", str(JOURNALS_DIR / "rates" / "prices" / "rbi")])
-                rbi_rates = load_rbi_rates(cur)
-        except (requests.RequestException, ValueError, RuntimeError, OSError) as exc:
-            print(f"[ERROR] RBI/FBIL refresh failed: {exc}", file=sys.stderr)
+            import update_rbi_archive
+        except ImportError:
+            if args.debug >= 1:
+                print("[INFO] update_rbi_archive.py not found alongside; "
+                      "skipping RBI archive refresh")
+        else:
+            try:
+                today = dt.date.today()
+                if args.dry_run:
+                    recs = update_rbi_archive.fetch_chunk(today - dt.timedelta(days=7), today)
+                    for d_str, c_str, r_str, u_str in update_rbi_archive.to_long_rows(recs):
+                        if c_str.upper() == cur:
+                            u_dec = Decimal(u_str)
+                            rbi_rates[dt.date.fromisoformat(d_str)] = (
+                                Decimal(r_str) / u_dec
+                            ).quantize(Q4, rounding=ROUND_HALF_UP)
+                else:
+                    update_rbi_archive.main(["--source", "nse", "--debug", str(args.debug),
+                                             "--archive-dir", str(JOURNALS_DIR / "rates" / "prices" / "rbi")])
+                    rbi_rates = load_rbi_rates(cur)
+            except (requests.RequestException, ValueError, RuntimeError, OSError) as exc:
+                print(f"[ERROR] RBI/FBIL refresh failed: {exc}", file=sys.stderr)
 
     if fetched:
         print()
